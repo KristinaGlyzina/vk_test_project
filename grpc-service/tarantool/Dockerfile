@@ -1,0 +1,6 @@
+FROM tarantool/tarantool:3.2
+
+COPY init.lua /opt/tarantool/init.lua
+WORKDIR /opt/tarantool
+
+CMD ["tarantool", "/opt/tarantool/init.lua"]

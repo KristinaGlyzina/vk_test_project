@@ -1,0 +1,26 @@
+services:
+  tarantool:
+    build:
+      context: ./tarantool
+    ports:
+      - "3301:3301"
+    volumes:
+      - tarantool-data:/var/lib/tarantool
+
+  kv-grpc:
+    build:
+      context: .
+    environment:
+      TARANTOOL_HOST: tarantool
+      TARANTOOL_PORT: 3301
+      TARANTOOL_USER: app
+      TARANTOOL_PASSWORD: app123
+      KV_SPACE: kv
+      GRPC_PORT: 50051
+    ports:
+      - "50051:50051"
+    depends_on:
+      - tarantool
+
+volumes:
+  tarantool-data:
