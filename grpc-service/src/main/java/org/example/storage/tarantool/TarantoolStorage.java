@@ -13,7 +13,7 @@ import java.util.Objects;
 import java.util.stream.Stream;
 
 public class TarantoolStorage implements KvStorage {
-
+    private static final int RANGE_PAGE_SIZE = 1000;
     private final TarantoolBoxClient client;
     private final String spaceName;
 
@@ -74,7 +74,7 @@ public class TarantoolStorage implements KvStorage {
         List<?> result = eval(
                 """
                         local space_name, key = ...
-                        local tuple = box.space[space_name]:get(key)
+                        local tuple = box.space[space_name]:get({key})
                         if tuple == nil then
                             return {false}
                         end
@@ -83,20 +83,26 @@ public class TarantoolStorage implements KvStorage {
                 spaceName, key
         );
 
-        if (result.isEmpty()) {
+        if (result == null || result.isEmpty()) {
             return new ValueResult(false, null);
         }
 
-        boolean found = Boolean.TRUE.equals(result.get(0));
+        Object payload = result.get(0);
+
+        if (!(payload instanceof List<?> tupleResult) || tupleResult.isEmpty()) {
+            return new ValueResult(false, null);
+        }
+
+        boolean found = Boolean.TRUE.equals(tupleResult.get(0));
         if (!found) {
             return new ValueResult(false, null);
         }
 
-        if (result.size() < 2 || result.get(1) == null) {
+        if (tupleResult.size() < 2 || tupleResult.get(1) == null) {
             return new ValueResult(true, null);
         }
 
-        return new ValueResult(true, TarantoolSupport.toBytes(result.get(1)));
+        return new ValueResult(true, TarantoolSupport.toBytes(tupleResult.get(1)));
     }
 
     @Override
@@ -106,7 +112,7 @@ public class TarantoolStorage implements KvStorage {
         eval(
                 """
                         local space_name, key = ...
-                        box.space[space_name]:delete(key)
+                        box.space[space_name]:delete({key})
                         return true
                         """,
                 spaceName, key
@@ -122,36 +128,54 @@ public class TarantoolStorage implements KvStorage {
             throw new IllegalArgumentException("keyFrom must be less than or equal to keyTo");
         }
 
-        List<?> rows = eval(
-                """
-                        local space_name, key_from, key_to = ...
-                        local out = {}
-                        
-                        for _, tuple in box.space[space_name].index.primary:pairs({key_from}, {iterator = 'GE'}) do
-                            local key = tuple[1]
-                            if key >= key_to then
-                                break
-                            end
-                            table.insert(out, {key, tuple[2]})
-                        end
-                        
-                        return out
-                        """,
-                spaceName, keyFrom, keyTo
-        );
 
-        List<KeyValue> items = new ArrayList<>();
-        for (Object row : rows) {
-            if (!(row instanceof List<?> tuple) || tuple.size() < 2) {
-                continue;
+        var iterator = new java.util.Iterator<KeyValue>() {
+            private List<KeyValue> batch = List.of();
+            private int index = 0;
+            private String nextKey = keyFrom;
+            private boolean exclusive = false;
+            private boolean finished = false;
+
+            @Override
+            public boolean hasNext() {
+                loadIfNeeded();
+                return index < batch.size();
             }
 
-            String key = String.valueOf(tuple.get(0));
-            byte[] value = tuple.get(1) == null ? null : TarantoolSupport.toBytes(tuple.get(1));
-            items.add(new KeyValue(key, value));
-        }
+            @Override
+            public KeyValue next() {
+                loadIfNeeded();
+                if (index >= batch.size()) {
+                    throw new java.util.NoSuchElementException();
+                }
+                return batch.get(index++);
+            }
 
-        return items.stream();
+            private void loadIfNeeded() {
+                if (finished || index < batch.size()) {
+                    return;
+                }
+
+                batch = fetchRangeBatch(nextKey, keyTo, RANGE_PAGE_SIZE, exclusive);
+                index = 0;
+
+                if (batch.isEmpty()) {
+                    finished = true;
+                    return;
+                }
+
+                nextKey = batch.get(batch.size() - 1).key();
+                exclusive = true;
+            }
+        };
+
+        return java.util.stream.StreamSupport.stream(
+                java.util.Spliterators.spliteratorUnknownSize(
+                        iterator,
+                        java.util.Spliterator.ORDERED | java.util.Spliterator.NONNULL
+                ),
+                false
+        );
     }
 
     @Override
@@ -208,5 +232,61 @@ public class TarantoolStorage implements KvStorage {
         }
         String message = current.getMessage();
         return message == null ? current.getClass().getName() : message;
+    }
+
+    private List<KeyValue> fetchRangeBatch(String keyFrom, String keyTo, int limit, boolean exclusive) {
+        List<?> result = eval(
+                """
+                        local space_name, key_from, key_to, limit, exclusive = ...
+                        local out = {}
+                        local count = 0
+    
+                        for _, tuple in box.space[space_name].index.primary:pairs({key_from}, {iterator = 'GE'}) do
+                            local key = tuple[1]
+    
+                            if exclusive and key == key_from then
+                                goto continue
+                            end
+    
+                            if key >= key_to then
+                                break
+                            end
+    
+                            table.insert(out, {key, tuple[2]})
+                            count = count + 1
+    
+                            if count >= limit then
+                                break
+                            end
+    
+                            ::continue::
+                        end
+    
+                        return out
+                        """,
+                spaceName, keyFrom, keyTo, limit, exclusive
+        );
+
+        if (result == null || result.isEmpty()) {
+            return List.of();
+        }
+
+        Object payload = result.get(0);
+        if (!(payload instanceof List<?> rows)) {
+            return List.of();
+        }
+
+        List<KeyValue> items = new ArrayList<>();
+        for (Object row : rows) {
+            if (!(row instanceof List<?> tuple) || tuple.size() < 2) {
+                continue;
+            }
+
+            String key = String.valueOf(tuple.get(0));
+            byte[] value = tuple.get(1) == null ? null : TarantoolSupport.toBytes(tuple.get(1));
+            items.add(new KeyValue(key, value));
+        }
+
+        return items;
     }
 }
